@@ -1,3 +1,4 @@
+import gc
 import os
 import time
 import numpy as np
@@ -45,6 +46,9 @@ class UploadForm(FlaskForm):
     submit = SubmitField('Transfer Style')
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+IS_RENDER = os.environ.get("RENDER", "").lower() == "true"
+if IS_RENDER:
+    torch.set_num_threads(1)
 
 encoder = VGGEncoder(os.path.join(BASE_DIR, 'vgg_normalised.pth')).to(device)
 decoder = Decoder().to(device)
@@ -92,6 +96,16 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
         if init_img.shape != content_t.shape:
             init_img = F.interpolate(init_img, size=content_t.shape[2:], mode="bilinear", align_corners=False)
 
+    if IS_RENDER:
+        # On Render free tier (512MB RAM / 0.1 vCPU), skip autograd refinement to prevent OOM and 502 timeouts
+        _, _, h, w = init_img.shape
+        scale = 512.0 / min(h, w)
+        out_h, out_w = int(round(h * scale)), int(round(w * scale))
+        stylized_image = F.interpolate(init_img, size=(out_h, out_w), mode="bicubic", align_corners=False).clamp(0, 1)
+        gc.collect()
+        print("Style transfer finished (Render low-memory mode).")
+        return stylized_image
+
     # Multi-layer VGG Gram & content refinement to remove decoder artifacts and sharpen style textures
     s_grams = [_gram_matrix(f).detach() for f in s_feats]
     c_target_4 = c_feats[3].detach()
@@ -125,7 +139,7 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
     return stylized_image
 
 
-def _bilateral_filter_torch(img_t, kernel_size=9, sigma_spatial=3.0, sigma_color=0.14):
+def _bilateral_filter_torch(img_t, kernel_size=5, sigma_spatial=2.0, sigma_color=0.14):
     """Fast vectorized bilateral filter on [1, C, H, W] tensor in [0, 1]."""
     pad = kernel_size // 2
     b, c, h, w = img_t.shape
@@ -161,14 +175,16 @@ def anime_style_transfer(content_image, style_image, alpha):
     """Edge-preserving bilateral smoothing, cel-shading, ink outlines, and soft style color grading."""
     alpha = max(0.0, min(1.0, float(alpha)))
     w, h = content_image.size
-    scale = 512.0 / min(w, h)
-    nw, nh = int(round(w * scale)), int(round(h * scale))
-    c_pil = content_image.resize((nw, nh), Image.BICUBIC)
+    work_scale = (320.0 if IS_RENDER else 384.0) / min(w, h)
+    ww, wh = int(round(w * work_scale)), int(round(h * work_scale))
+    c_pil = content_image.resize((ww, wh), Image.BICUBIC)
     s_pil = style_image.resize((256, 256), Image.BICUBIC)
 
     c_np = np.asarray(c_pil, dtype=np.float32) / 255.0
     if alpha == 0.0:
-        return torch.from_numpy(c_np).permute(2, 0, 1).unsqueeze(0)
+        out_t = torch.from_numpy(c_np).permute(2, 0, 1).unsqueeze(0)
+        out_scale = 512.0 / min(w, h)
+        return F.interpolate(out_t, size=(int(round(h * out_scale)), int(round(w * out_scale))), mode="bicubic", align_corners=False).clamp(0, 1)
 
     s_np = np.asarray(s_pil, dtype=np.float32) / 255.0
     toned_np = _soft_color_transfer(c_np, s_np, strength=0.55 * alpha)
@@ -176,7 +192,7 @@ def anime_style_transfer(content_image, style_image, alpha):
     t = torch.from_numpy(toned_np).permute(2, 0, 1).unsqueeze(0)
     with torch.no_grad():
         for _ in range(3):
-            t = _bilateral_filter_torch(t, kernel_size=9, sigma_spatial=3.0, sigma_color=0.14)
+            t = _bilateral_filter_torch(t, kernel_size=5, sigma_spatial=2.0, sigma_color=0.14)
 
     smooth_np = t.squeeze(0).permute(1, 2, 0).numpy()
     levels = 10.0
@@ -193,7 +209,9 @@ def anime_style_transfer(content_image, style_image, alpha):
 
     ink_color = np.array([0.12, 0.09, 0.08], dtype=np.float32)
     out_np = np.clip(cel_np * edge_mask[:, :, None] + ink_color[None, None, :] * (1.0 - edge_mask[:, :, None]), 0.0, 1.0)
-    return torch.from_numpy(out_np).permute(2, 0, 1).unsqueeze(0)
+    out_t = torch.from_numpy(out_np).permute(2, 0, 1).unsqueeze(0)
+    out_scale = 512.0 / min(w, h)
+    return F.interpolate(out_t, size=(int(round(h * out_scale)), int(round(w * out_scale))), mode="bicubic", align_corners=False).clamp(0, 1)
 
 
 def save_image(image, path):
@@ -256,6 +274,8 @@ def index():
                 result_image = result_filename
             except Exception as e:
                 error = str(e)
+            finally:
+                gc.collect()
     else:
         if not content_filename:
             error = 'Please upload content image'
