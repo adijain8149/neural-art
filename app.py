@@ -56,6 +56,7 @@ decoder.load_state_dict(torch.load(os.path.join(BASE_DIR, 'experiment', 'final_e
 
 encoder.eval()
 decoder.eval()
+gc.collect()
 
 def allowed_file(filename):
     return '.' in filename and \
@@ -76,8 +77,9 @@ def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
     print(f"Starting style transfer with alpha={alpha}...")
     alpha = max(0.0, min(1.0, float(alpha)))
 
+    work_size = 256 if IS_RENDER else 384
     work_transform = transforms.Compose([
-        transforms.Resize(384, interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.Resize(work_size, interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.ToTensor()
     ])
     content_t = work_transform(content_image).unsqueeze(0).to(device)
